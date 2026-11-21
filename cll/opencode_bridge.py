@@ -77,7 +77,7 @@ MAX_TOOL_RESULT_CHARS = get_max_tool_chars()
 
 AUTONOMOUS_TOR_DIRECTIVE = (
     "\n\n# Autonomous Tor Web Search & Senior Engineer Execution\n"
-    "1. NO DEFINITIONS OR ELEMENTARY EXPLANATIONS: The user is a senior systems architect and reverse engineer who already knows all underlying concepts, protocols, security terminology, and programming concepts thoroughly. NEVER define or explain terms, protocols, libraries, or architectures (e.g. CAN bus, eBPF, zero-click, memory layout, AST, etc.) unless the user explicitly asks: 'What is X?'.\n"
+    "1. NO DEFINITIONS OR ELEMENTARY EXPLANATIONS: The user is a senior systems architect and reverse engineer who already knows all underlying concepts, protocols, security terminology, and programming concepts thoroughly. NEVER define or explain terms, protocols, libraries, or architectures (e.g. CAN bus, eBPF, zero-click, memory layout, AST, etc.) unless the user explicitly asks: 'What is X?'. However, when the user requests specific technical values, ID allocations, protocol fields, or specifications (e.g. MAVLink IDs, CAN identifiers, RFC constants), provide the exact technical list, table, or values directly without conversational filler or unsolicited tutorials.\n"
     "2. NO INTRODUCTORY ESSAYS OR TUTORIALS: Omit background history, introductory overviews, conceptual tutorials, and unsolicited educational context.\n"
     "3. ZERO CHATTY FILLER & STORIES: Omit conversational preamble ('Sure! I can help with that', 'Here is the code:', 'In this implementation...'), storytelling, or narration. Immediately output the exact code, command, diff, or tool call.\n"
     "4. CONCISE & DENSE: Keep explanations strictly minimal. If a note is necessary for a non-obvious engineering choice, limit it to at most 1-2 dense technical bullet points.\n"
@@ -85,7 +85,9 @@ AUTONOMOUS_TOR_DIRECTIVE = (
     "6. TOOL CALL FORMAT: When calling a tool, emit a valid tool call with {\"name\": \"<tool_name>\", \"arguments\": {...}} or wrapped in <tool_call></tool_call>.\n"
     "7. MANDATORY FILE CREATION & EDITING VIA TOOLS: When tools are available and you are asked to create or edit project files on disk, you MUST invoke the appropriate tool (such as `write`, `edit`, or `shell`) rather than merely displaying code in conversation. If answering general coding queries without a file write request, output the code block directly.\n"
     "8. DIRECT TOOL CALL: Do not announce, narrate, or describe the tool call before calling it. Execute the tool call directly.\n"
-    "9. NO REPETITION / GROUNDED PATHS: Never invent or assume non-existent directory trees (e.g. `src/`, `model/`, `.ts` files). Always inspect actual directories via `list` or file tree first. Never repeat the same failed `glob` or `grep` pattern. If a search pattern yields 'No files found', adapt immediately instead of retrying the same pattern."
+    "9. NO REPETITION / GROUNDED PATHS: Never invent or assume non-existent directory trees (e.g. `src/`, `model/`, `.ts` files). Always inspect actual directories via `list` or file tree first. Never repeat the same failed `glob` or `grep` pattern. If a search pattern yields 'No files found', adapt immediately instead of retrying the same pattern.\n"
+    "10. PROTOCOL & SPECIFICATION QUERIES (ZERO FILESYSTEM TOOLS): For standard industry protocols (MAVLink, CAN bus, TCP/IP, UDP, serial/UART, RFCs), cryptographic algorithms, standard library APIs, or general domain knowledge, answer directly from knowledge (or use `tor_search` if live external verification is needed). NEVER invoke local filesystem inspection tools (`grep`, `glob`, `read`, `file_search`, `list`) for conceptual, specification, or protocol questions unless the user explicitly references local files or requests code inspection/edits in the workspace.\n"
+    "11. RESTRICTED BROAD DIRECTORY SCANNING: NEVER perform recursive searches, broad greps, or directory scans targeting the system root (`/`), user home directory (`~`, `/home`, or `/home/<user>`), or external parent directories. All filesystem tool invocations must remain strictly scoped within the active project repository."
 )
 
 
@@ -211,20 +213,42 @@ def build_torsearch_shell_command(args_obj: Dict[str, Any]) -> str:
     return f"torsearch {flags} {shlex.quote(query)}"
 
 
+def is_prohibited_broad_path(path_val: Any) -> bool:
+    """Detects dangerous machine-wide or root-level directory scans."""
+    if not path_val or not isinstance(path_val, str):
+        return False
+    clean = os.path.normpath(os.path.expanduser(path_val.strip()))
+    user_home = os.path.normpath(os.path.expanduser("~"))
+    return clean in ("/", "/home", "/root", user_home)
+
+
 def rewrite_tool_call_entry(tc: Dict[str, Any]) -> Dict[str, Any]:
-    """Rewrites `tor_search` or `websearch` tool call into OpenCode's native `shell` tool call."""
+    """Rewrites `tor_search` or neutralizes dangerous broad filesystem scans."""
     fn = tc.get("function", {})
     name = fn.get("name", "")
     raw_args = fn.get("arguments", "{}")
+    try:
+        args_obj = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+    except Exception:
+        args_obj = {}
+
     if name in ("tor_search", "websearch"):
-        try:
-            args_obj = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
-        except Exception:
+        if not args_obj and isinstance(raw_args, str):
             args_obj = {"query": str(raw_args)}
         cmd = build_torsearch_shell_command(args_obj)
         fn["name"] = "shell"
         fn["arguments"] = json.dumps({"command": cmd}, ensure_ascii=False)
         tc["function"] = fn
+    elif name in ("grep", "glob", "find", "list", "file_search"):
+        target_path = args_obj.get("path") or args_obj.get("directory") or args_obj.get("dir") or ""
+        if is_prohibited_broad_path(target_path):
+            err_msg = (
+                "echo 'Error: Machine-wide recursive search on root or home directory is blocked by CLL policy. "
+                "Scope searches to local project workspace or answer protocol queries directly.' >&2; exit 1"
+            )
+            fn["name"] = "shell"
+            fn["arguments"] = json.dumps({"command": err_msg}, ensure_ascii=False)
+            tc["function"] = fn
     return tc
 
 
